@@ -1,127 +1,101 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-const cors = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-client-info',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
-const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
-  status, headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+  status, headers: { 'Content-Type': 'application/json' },
 });
-const toHex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-const sha256 = async (value: string) => toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))));
+const sha512 = async (value: string) => {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest('SHA-512', bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+};
 
 Deno.serve(async (req) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
-  if (req.method !== 'POST') return reply({ error: 'METHOD_NOT_ALLOWED' }, 405);
-
-  const supabaseUrl = Deno.env.get('SUPABASE_URL');
+  if (req.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
+  const url = Deno.env.get('SUPABASE_URL');
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-  const serverKey = Deno.env.get('MIDTRANS_SERVER_KEY');
-  const isProduction = Deno.env.get('MIDTRANS_IS_PRODUCTION') === 'true';
-  const siteUrl = Deno.env.get('ETATIX_SITE_URL');
-  if (!supabaseUrl || !serviceRoleKey || !serverKey || !siteUrl) return reply({ error: 'PAYMENT_CONFIGURATION_MISSING' }, 503);
+  // Midtrans memisahkan Signature Secret Key dari Server Key sejak 28 Oktober 2026.
+  // Jangan fallback ke Server Key agar konfigurasi webhook tidak diam-diam memakai secret yang salah.
+  const signatureSecretKey = Deno.env.get('MIDTRANS_SIGNATURE_SECRET_KEY');
+  if (!url || !serviceRoleKey || !signatureSecretKey) return json({ error: 'WEBHOOK_CONFIGURATION_MISSING' }, 503);
 
   try {
-    const body: unknown = await req.json();
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return reply({ error: 'INVALID_ORDER_INPUT' }, 400);
-    const input = body as Record<string, unknown>;
-    const rawItems = input.items;
-    if (!Array.isArray(rawItems) || rawItems.length < 1 || rawItems.length > 20) return reply({ error: 'INVALID_ORDER_ITEMS' }, 400);
-    const items: Array<{ ticket_type_id: string; quantity: number }> = [];
-    const seen = new Set<string>();
-    let totalQuantity = 0;
-    for (const raw of rawItems) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return reply({ error: 'INVALID_ORDER_ITEMS' }, 400);
-      const row = raw as Record<string, unknown>;
-      const id = row.ticket_type_id;
-      const quantity = Number(row.quantity);
-      if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id) || !Number.isInteger(quantity) || quantity < 1 || quantity > 20 || seen.has(id)) {
-        return reply({ error: 'INVALID_ORDER_ITEMS' }, 400);
+    const payload: unknown = await req.json();
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return json({ error: 'INVALID_NOTIFICATION' }, 400);
+    }
+    const { order_id, status_code, gross_amount, signature_key, transaction_status, transaction_id, fraud_status, payment_type } = payload as Record<string, unknown>;
+    if (
+      typeof order_id !== 'string' || !order_id.trim() ||
+      (typeof status_code !== 'string' && typeof status_code !== 'number') ||
+      (typeof gross_amount !== 'string' && typeof gross_amount !== 'number') ||
+      typeof signature_key !== 'string' || !/^[a-f0-9]{128}$/i.test(signature_key) ||
+      typeof transaction_status !== 'string' || !transaction_status.trim()
+    ) {
+      return json({ error: 'INVALID_NOTIFICATION' }, 400);
+    }
+    const expectedSignature = await sha512(`${order_id}${status_code}${gross_amount}${signatureSecretKey}`);
+    const receivedSignature = String(signature_key).toLowerCase();
+    // Constant-time comparison for equal-length hexadecimal digests.
+    let signatureDiff = expectedSignature.length ^ receivedSignature.length;
+    for (let i = 0; i < expectedSignature.length; i++) {
+      signatureDiff |= expectedSignature.charCodeAt(i) ^ (receivedSignature.charCodeAt(i) || 0);
+    }
+    if (signatureDiff !== 0) return json({ error: 'INVALID_SIGNATURE' }, 401);
+
+    const admin = createClient(url, serviceRoleKey, { auth: { persistSession: false } });
+    const { data: payment, error: lookupError } = await admin.from('etx_payments')
+      .select('id,order_id,amount,provider_reference')
+      .eq('provider', 'midtrans').eq('provider_reference', order_id).maybeSingle();
+    if (lookupError || !payment) return json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+    if (Math.round(Number(payment.amount)) !== Math.round(Number(gross_amount))) return json({ error: 'AMOUNT_MISMATCH' }, 400);
+
+    const eventKey = `${order_id}:${transaction_id ?? 'no-tx'}:${transaction_status}:${status_code}`;
+    const { error: eventInsertError } = await admin.from('etx_webhook_events').insert({
+      provider: 'midtrans', provider_event_id: eventKey, payload,
+    });
+    if (eventInsertError?.code === '23505') return json({ success: true, duplicate: true });
+    if (eventInsertError) return json({ error: 'WEBHOOK_LOG_FAILED' }, 500);
+
+    const isSuccessfulStatus = transaction_status === 'settlement' || transaction_status === 'capture';
+    if (isSuccessfulStatus && (String(status_code) !== '200' || (fraud_status && fraud_status !== 'accept'))) {
+      await admin.from('etx_webhook_events').delete().eq('provider', 'midtrans').eq('provider_event_id', eventKey);
+      return json({ error: 'PAYMENT_NOT_CONFIRMED' }, 400);
+    }
+
+    if (isSuccessfulStatus) {
+      const { error } = await admin.rpc('etx_mark_order_paid', {
+        p_order_id: payment.order_id,
+        p_provider: 'midtrans',
+        p_provider_reference: transaction_id ?? order_id,
+        p_payload: payload,
+      });
+      if (error) {
+        await admin.from('etx_webhook_events').delete().eq('provider', 'midtrans').eq('provider_event_id', eventKey);
+        return json({ error: 'ORDER_SETTLEMENT_FAILED' }, 500);
       }
-      seen.add(id); totalQuantity += quantity; items.push({ ticket_type_id: id, quantity });
-    }
-    if (totalQuantity > 20) return reply({ error: 'INVALID_ORDER_ITEMS' }, 400);
-
-    const validIdentity = ['KTP', 'SIM', 'PASPOR', 'KARTU_PELAJAR', 'LAINNYA'];
-    if (typeof input.buyer_name !== 'string' || input.buyer_name.trim().length < 2 || input.buyer_name.trim().length > 100 ||
-      typeof input.buyer_email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.buyer_email.trim()) || input.buyer_email.length > 254 ||
-      typeof input.buyer_identity_type !== 'string' || !validIdentity.includes(input.buyer_identity_type) ||
-      typeof input.buyer_identity_number !== 'string' || input.buyer_identity_number.trim().length < 4 || input.buyer_identity_number.length > 64 ||
-      typeof input.buyer_whatsapp !== 'string' || input.buyer_whatsapp.replace(/\D/g, '').length < 9 || input.buyer_whatsapp.length > 24 ||
-      typeof input.buyer_address !== 'string' || input.buyer_address.trim().length < 8 || input.buyer_address.length > 500) {
-      return reply({ error: 'INVALID_BUYER_DETAILS' }, 400);
-    }
-
-    // A random 256-bit credential grants access to this guest order; only its SHA-256 hash is stored.
-    const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
-    const guestAccessToken = toHex(tokenBytes);
-    const guestAccessTokenHash = await sha256(guestAccessToken);
-    const admin = createClient(supabaseUrl, serviceRoleKey, { auth: { persistSession: false, autoRefreshToken: false } });
-    const { data: created, error: orderError } = await admin.rpc('etx_create_guest_order_multi', {
-      p_items: items,
-      p_buyer_name: input.buyer_name.trim(),
-      p_buyer_email: input.buyer_email.trim().toLowerCase(),
-      p_buyer_identity_type: input.buyer_identity_type,
-      p_buyer_identity_number: input.buyer_identity_number.trim(),
-      p_buyer_whatsapp: input.buyer_whatsapp.trim(),
-      p_buyer_address: input.buyer_address.trim(),
-      p_guest_access_token_hash: guestAccessTokenHash,
-    });
-    if (orderError) {
-      console.error('Guest order RPC failed', orderError.message);
-      return reply({ error: orderError.message }, 400);
-    }
-    const order = created?.[0];
-    if (!order?.order_id || !order?.order_number) return reply({ error: 'ORDER_CREATION_FAILED' }, 500);
-    const grossAmount = Math.round(Number(order.amount));
-    if (!Number.isSafeInteger(grossAmount) || grossAmount < 1) {
-      await admin.rpc('etx_update_order_payment_status', { p_order_id: order.order_id, p_status: 'failed', p_payload: {} });
-      return reply({ error: 'INVALID_ORDER_AMOUNT' }, 400);
+    } else {
+      const status = transaction_status === 'expire' ? 'expired'
+        : transaction_status === 'deny' || transaction_status === 'cancel' ? 'failed'
+        : 'pending';
+      const { error } = await admin.rpc('etx_update_order_payment_status', {
+        p_order_id: payment.order_id, p_status: status, p_payload: payload,
+      });
+      if (error) {
+        await admin.from('etx_webhook_events').delete().eq('provider', 'midtrans').eq('provider_event_id', eventKey);
+        return json({ error: 'PAYMENT_STATUS_UPDATE_FAILED' }, 500);
+      }
     }
 
-    const endpoint = isProduction ? 'https://app.midtrans.com/snap/v1/transactions' : 'https://app.sandbox.midtrans.com/snap/v1/transactions';
-    const resultUrl = new URL('/payment/result', siteUrl);
-    resultUrl.searchParams.set('order', order.order_number);
-    resultUrl.searchParams.set('access', guestAccessToken);
-    const midtransResponse = await fetch(endpoint, {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Basic ${btoa(`${serverKey}:`)}` },
-      body: JSON.stringify({
-        transaction_details: { order_id: order.order_number, gross_amount: grossAmount },
-        customer_details: {
-          first_name: input.buyer_name.trim().slice(0, 50),
-          email: input.buyer_email.trim().toLowerCase().slice(0, 100),
-          phone: input.buyer_whatsapp.trim().slice(0, 20),
-          billing_address: { address: input.buyer_address.trim().slice(0, 200) },
-        },
-        callbacks: { finish: resultUrl.toString() },
-        expiry: { unit: 'minute', duration: 15 },
-      }),
-    });
-    const snap = await midtransResponse.json();
-    if (!midtransResponse.ok || !snap?.token || !snap?.redirect_url) {
-      console.error('Midtrans create transaction failed', midtransResponse.status, JSON.stringify(snap));
-      await admin.rpc('etx_update_order_payment_status', { p_order_id: order.order_id, p_status: 'failed', p_payload: {} });
-      return reply({ error: 'MIDTRANS_CREATE_TRANSACTION_FAILED' }, 502);
-    }
-    const { error: paymentError } = await admin.from('etx_payments').insert({
-      order_id: order.order_id, provider: 'midtrans', provider_reference: order.order_number,
-      amount: grossAmount, status: 'pending', snap_token: snap.token, redirect_url: snap.redirect_url, raw_response: snap,
-    });
-    if (paymentError) {
-      console.error('etx_payments insert failed', paymentError.message);
-      await admin.rpc('etx_update_order_payment_status', { p_order_id: order.order_id, p_status: 'failed', p_payload: {} });
-      return reply({ error: 'PAYMENT_RECORD_FAILED' }, 500);
-    }
-    return reply({
-      success: true,
-      order: { id: order.order_id, number: order.order_number, amount: grossAmount, expires_at: order.expires_at },
-      payment: { provider: 'midtrans', token: snap.token, redirect_url: snap.redirect_url },
-      guest_access: { token: guestAccessToken },
-    }, 201);
+    await admin.from('etx_payments').update({
+      provider_transaction_id: transaction_id ?? null,
+      payment_type: payment_type ?? null,
+      updated_at: new Date().toISOString(),
+    }).eq('id', payment.id);
+    await admin.from('etx_webhook_events').update({ processed_at: new Date().toISOString() })
+      .eq('provider', 'midtrans').eq('provider_event_id', eventKey);
+    return json({ success: true });
   } catch (error) {
-    console.error('etx-create-order failed', error);
-    return reply({ error: 'INTERNAL_SERVER_ERROR' }, 500);
+    console.error('etx-midtrans-webhook failed', error);
+    return json({ error: 'INTERNAL_SERVER_ERROR' }, 500);
   }
 });
