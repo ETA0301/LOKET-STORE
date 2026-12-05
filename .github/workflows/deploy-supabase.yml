@@ -5,10 +5,18 @@ on:
   push:
     branches:
       - main
+    paths:
+      - 'supabase/functions/**'
+      - 'supabase/config.toml'
+      - '.github/workflows/deploy-supabase.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: supabase-production-deploy
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -31,35 +39,49 @@ jobs:
       - name: Validate configuration
         shell: bash
         run: |
+          set -euo pipefail
+
           if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
-            echo "ERROR: SUPABASE_ACCESS_TOKEN belum diatur"
+            echo "::error::SUPABASE_ACCESS_TOKEN belum diatur"
             exit 1
           fi
 
           if [ -z "$SUPABASE_PROJECT_REF" ]; then
-            echo "ERROR: SUPABASE_PROJECT_REF belum diatur"
+            echo "::error::SUPABASE_PROJECT_REF belum diatur"
             exit 1
           fi
 
           if [ ! -d "supabase/functions" ]; then
-            echo "ERROR: Folder supabase/functions tidak ditemukan"
+            echo "::error::Folder supabase/functions tidak ditemukan"
             exit 1
           fi
 
-          echo "Configuration valid"
+          FUNCTION_COUNT=$(find supabase/functions \
+            -mindepth 1 -maxdepth 1 -type d | wc -l)
+
+          if [ "$FUNCTION_COUNT" -eq 0 ]; then
+            echo "::error::Tidak ada Edge Function ditemukan"
+            exit 1
+          fi
+
+          echo "Konfigurasi valid"
+          echo "Jumlah Edge Functions: $FUNCTION_COUNT"
 
       - name: Show available functions
         shell: bash
         run: |
-          echo "Daftar Edge Functions:"
-          find supabase/functions -mindepth 1 -maxdepth 1 -type d
+          set -euo pipefail
+          find supabase/functions \
+            -mindepth 1 -maxdepth 1 -type d -print
 
       - name: Deploy all Supabase Edge Functions
         shell: bash
         run: |
+          set -euo pipefail
+
           supabase functions deploy \
             --project-ref "$SUPABASE_PROJECT_REF" \
             --yes
 
       - name: Deployment completed
-        run: echo "All Edge Functions deployment finished successfully."
+        run: echo "All Supabase Edge Functions deployed successfully."
