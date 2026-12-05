@@ -13,7 +13,7 @@
 .stack{display:grid;gap:11px}
 
 
-/* Shared ETATIX master header: based on legacy-reference/index-v1.html */
+/* Shared LOKET STORE master header: based on legacy-reference/index-v1.html */
 .site-header{position:sticky;top:0;z-index:100;background:#12337D;color:#fff;box-shadow:0 2px 14px rgba(21,44,126,.28)}
 .site-header-inner{width:min(1180px,100%);margin:0 auto;padding:11px 16px;min-height:64px;display:flex;align-items:center;justify-content:space-between;gap:12px}
 .site-logo{display:flex;align-items:center;gap:8px;min-width:0;color:#fff}
@@ -55,7 +55,7 @@ body{padding-bottom:92px}
 }
 @media(prefers-reduced-motion:reduce){.site-icon-button,.site-dropdown a,.site-bottom-link{transition:none}}
 
-/* ETA TIX storefront — visual direction based on the supplied ARTATIX reference */
+/* LOKET STORE storefront — visual direction based on the supplied ARTATIX reference */
 :root{color-scheme:light;--bg:#f4f7fe;--panel:#fff;--muted:#66708f;--purple:#315fe8;--line:#e3e9f8}
 body{background:#f4f7fe;color:#1a2140;font-family:'Plus Jakarta Sans',Inter,system-ui,-apple-system,'Segoe UI',sans-serif;-webkit-font-smoothing:antialiased}
 .site-brand-name strong{font-size:1.12em;letter-spacing:-.7px}
