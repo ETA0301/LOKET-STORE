@@ -1,0 +1,51 @@
+
+name: Deploy LOKET STORE Production
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy Supabase Edge Functions
+    runs-on: ubuntu-latest
+
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Validate configuration
+        run: |
+          test -n "$SUPABASE_ACCESS_TOKEN"
+          test -n "$PROJECT_REF"
+          test -f supabase/config.toml
+          test -d supabase/functions
+
+      - name: Deploy create order
+        run: supabase functions deploy etx-create-order --project-ref "$PROJECT_REF"
+
+      - name: Deploy guest order status
+        run: supabase functions deploy etx-guest-order-status --project-ref "$PROJECT_REF"
+
+      - name: Deploy Midtrans webhook
+        run: supabase functions deploy etx-midtrans-webhook --project-ref "$PROJECT_REF"
+
+      - name: Deploy my tickets
+        run: supabase functions deploy etx-my-tickets --project-ref "$PROJECT_REF"
+
+      - name: Deploy checkin
+        run: supabase functions deploy etx-checkin --project-ref "$PROJECT_REF"
+
+      - name: Deployment completed
+        run: echo "All five Edge Functions deployed."
